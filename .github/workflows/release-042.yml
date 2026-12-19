@@ -1,0 +1,72 @@
+name: Release signed 0.4.2 delta
+on:
+  push:
+    branches: [main]
+    paths: ['releases/0.4.2/**','.github/workflows/release-042.yml']
+permissions:
+  contents: write
+concurrency: release-042
+jobs:
+  publish:
+    if: github.repository == 'oreskiy/Iommu-Updates'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate distribution files and pinned Ed25519 signature
+        run: |
+          set -euo pipefail
+          mkdir dist
+          src=releases/0.4.2
+          pkg=iommu-0.4.2-amd64-from-0.4.1.upd
+          cp "$src/boot-delta.xz" package.xz
+          echo 'f72400a8f8dc55483a319a6252ef051ec4e568dde8ffb5e60937fbcbf04db16a  package.xz' | sha256sum -c -
+          xz -dc package.xz > "dist/$pkg"
+          cp "$src/install-042.sh" dist/
+          cp "$src/SHA256SUMS" dist/
+          (cd dist && sha256sum -c SHA256SUMS)
+          bash -n dist/install-042.sh
+          python3 - "$pkg" <<'PY'
+          import sys, pathlib
+          p = pathlib.Path
+          raw = (p("dist") / sys.argv[1]).read_bytes()
+          magic = b"IOMMU-UPD2\n"
+          assert raw.startswith(magic)
+          offset = len(magic)
+          body = raw[offset+64:]
+          assert body.startswith(b"0.4.2\n\x7fELF")
+          p("signature").write_bytes(raw[offset:offset+64])
+          p("message").write_bytes(magic + body)
+          PY
+          cat > public.pem <<'KEY'
+          -----BEGIN PUBLIC KEY-----
+          MCowBQYDK2VwAyEA+i5p/LdlRvYEOVlxr32RYlFOOyoSzBmkEwfl0WA4LbY=
+          -----END PUBLIC KEY-----
+          KEY
+          openssl pkeyutl -verify -pubin -inkey public.pem -rawin -in message -sigfile signature
+      - name: Check draft downloads byte for byte before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=0.4.2
+          if gh release view "$tag" >/dev/null 2>&1; then exit 1; fi
+          gh api "repos/$GITHUB_REPOSITORY/tags" --paginate --jq '.[].name' > tags
+          if grep -Fxq "$tag" tags; then exit 1; fi
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --draft \
+            --title "Iommu 0.4.2 beta · запуск Yetta и восстановление" --notes-file releases/0.4.2/README.md
+          gh api "repos/$GITHUB_REPOSITORY/releases" | jq -e --arg tag "$tag" '.[] | select(.tag_name == $tag)' >draft.json
+          jq -e --arg sha "$GITHUB_SHA" '.draft and .target_commitish == $sha and (.assets | length == 3)' draft.json
+          mkdir verified
+          for file in dist/*; do
+            name=${file##*/}
+            id=$(jq -er --arg name "$name" '.assets[] | select(.name==$name) | .id' draft.json)
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" >"verified/$name"
+            cmp "$file" "verified/$name"
+          done
+          (cd verified && sha256sum -c SHA256SUMS)
+          gh release edit "$tag" --draft=false
+          gh release view "$tag" --json url,isDraft,isPrerelease,assets
+          gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha | grep -Fx "$GITHUB_SHA"
